@@ -109,4 +109,5 @@ raw 核对保留函数引用索引，与出现顺序对齐的函数体及二进�
 3. 指令数量/顺序/opcode 不同，或某条 `New*WithBuffer` 解析后的字面量不同（detail 形如 `NewArrayWithBuffer r2 size=44 n=44 entry 7: [String "a"] vs [String "b"]`）→ 真差异，回退正确，向 Hermes 上游报告。detail 带 `undecodable` 说明无法解码，归为 `dump-failed`；可能是损坏的 HBC，也可能是验证器尚不支持的布局，不能直接断言上游错误。
    detail 形如 `Array Buffer entry N: … vs …` 时，说明文件结构未被识别、缓冲区是按整段 dump 文本比的（比较结果的 `literals` 为 `buffer`，该字段不进日志），差异可能是 §2 的重叠误杀，需人工用二进制解码核对。
 4. `dump-failed` → 校验无法完成；检查解析原因、编译器版本、超时与 stderr。它不是等价证据，也不必然是与字节码无关的进程错误。
+   `plain compile failed: …` / `base compile failed: …` 是编译进程本身没跑完：`timed out after …` 是 CLI 的期限（`PUSHY_HERMES_COMPILE_TIMEOUT_MS`，默认 300s）；`signal SIGKILL (killed outside the CLI, often out of memory)` 多为构建机内存不足（校验时 base 与 plain 两次 hermesc 并行，峰值内存翻倍）。旧版 CLI 对 plain 侧只写 `exit null`，无法区分这两种情况。
 5. 需要完整现场：`PUSHY_HERMES_BASE_DEBUG=1 pushy bundle …`，两份反汇编在中间目录旁 `hermes-base-dump-{base,plain}.txt`。

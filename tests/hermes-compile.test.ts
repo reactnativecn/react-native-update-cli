@@ -200,6 +200,71 @@ exec "${hermesc}" "$@"
     expect(leftovers()).toEqual([]);
   });
 
+  // Production reported `plain compile failed: exit null` for verification
+  // compiles that were SIGKILLed: no status, and nothing to tell the CLI's
+  // deadline from the OOM killer. Both must now say which it was.
+  const plainWrapper = (body: string) => {
+    const wrapperDir = path.join(
+      dir,
+      'node_modules/react-native/sdks/hermesc/linux64-bin',
+    );
+    ensureDirSync(wrapperDir);
+    const wrapper = path.join(wrapperDir, 'hermesc');
+    fs.writeFileSync(
+      wrapper,
+      `#!/bin/sh
+case "$*" in *"/plain/"*) ${body};; esac
+exec "${hermesc}" "$@"
+`,
+      { mode: 0o755 },
+    );
+    return wrapper;
+  };
+
+  test('a verification compile killed from outside reports the signal', async () => {
+    const result = await compileHermesByteCode({
+      bundleName,
+      outputFolder,
+      sourcemapOutput: '',
+      shouldCleanSourcemap: true,
+      baseRequest: { option: baseHbc, verify: true },
+      hermesCommand: plainWrapper('kill -KILL $$'),
+    });
+    expect(result.base).toBeNull();
+    expect(result.outcome).toBe('dump-failed');
+    expect(result.outcomeDetail).toBe(
+      'plain compile failed: signal SIGKILL (killed outside the CLI, often out of memory)',
+    );
+    expect(leftovers()).toEqual([]);
+  });
+
+  test('a verification compile past the deadline reports the timeout', async () => {
+    const previous = process.env.PUSHY_HERMES_COMPILE_TIMEOUT_MS;
+    process.env.PUSHY_HERMES_COMPILE_TIMEOUT_MS = '3000';
+    try {
+      const result = await compileHermesByteCode({
+        bundleName,
+        outputFolder,
+        sourcemapOutput: '',
+        shouldCleanSourcemap: true,
+        baseRequest: { option: baseHbc, verify: true },
+        hermesCommand: plainWrapper(
+          `exec "${process.execPath}" -e 'setInterval(() => {}, 1000)'`,
+        ),
+      });
+      expect(result.base).toBeNull();
+      expect(result.outcome).toBe('dump-failed');
+      expect(result.outcomeDetail).toBe(
+        'plain compile failed: timed out after 3s (PUSHY_HERMES_COMPILE_TIMEOUT_MS)',
+      );
+      expect(leftovers()).toEqual([]);
+    } finally {
+      if (previous === undefined)
+        delete process.env.PUSHY_HERMES_COMPILE_TIMEOUT_MS;
+      else process.env.PUSHY_HERMES_COMPILE_TIMEOUT_MS = previous;
+    }
+  }, 15000);
+
   test('a hanging base compile times out and reuses the successful plain compile', async () => {
     const wrapperDir = path.join(
       dir,
@@ -229,7 +294,9 @@ exec "${hermesc}" "$@"
         hermesCommand: wrapper,
       });
       expect(result.base).toBeNull();
-      expect(result.outcomeDetail).toContain('base compile failed');
+      expect(result.outcomeDetail).toBe(
+        'base compile failed: timed out after 250ms (PUSHY_HERMES_COMPILE_TIMEOUT_MS)',
+      );
       expect(
         getHbcVersion(fs.readFileSync(path.join(outputFolder, bundleName))),
       ).toBe(probeHbcVersion(hermesc!)!);
