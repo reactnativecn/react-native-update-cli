@@ -739,7 +739,7 @@ function assertSuccessfulSyncProcess(
     throw new Error(
       `${command} failed with ${
         result.status === null
-          ? `signal ${result.signal}`
+          ? describeProcessFailure(result)
           : `exit code ${result.status}`
       }`,
     );
@@ -895,6 +895,32 @@ interface ProcessOutcome {
   signal: NodeJS.Signals | null;
   stderr: string;
   error?: Error;
+  /** killed by our own deadline (in ms), not by something outside the CLI */
+  timedOutAfterMs?: number;
+}
+
+/**
+ * Why a process failed, for the console and for the reported detail. A
+ * process that exits on a signal has no status, so `exit ${status}` alone
+ * reads `exit null` and says nothing; the CLI's own deadline and an outside
+ * kill (on a build machine usually the OOM killer, both are SIGKILL) are told
+ * apart, since the fix for each is different. Keep `/` out of the wording:
+ * the redaction pass would take it for a path.
+ */
+export function describeProcessFailure(
+  outcome: SyncProcessResult & { timedOutAfterMs?: number },
+): string {
+  if (outcome.error) return String(outcome.error.message ?? outcome.error);
+  if (outcome.timedOutAfterMs !== undefined) {
+    const ms = outcome.timedOutAfterMs;
+    const after = ms % 1000 ? `${ms}ms` : `${ms / 1000}s`;
+    return `timed out after ${after} (PUSHY_HERMES_COMPILE_TIMEOUT_MS)`;
+  }
+  if (outcome.signal === 'SIGKILL') {
+    return 'signal SIGKILL (killed outside the CLI, often out of memory)';
+  }
+  if (outcome.signal) return `signal ${outcome.signal}`;
+  return `exit ${outcome.status}`;
 }
 
 /** captured stderr is bounded to this much head and this much tail */
@@ -909,12 +935,18 @@ function runProcess(
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       stdio: ['ignore', 'ignore', captureStderr ? 'pipe' : 'ignore'],
-      timeout: hermesTimeout(
-        process.env.PUSHY_HERMES_COMPILE_TIMEOUT_MS,
-        300_000,
-      ),
-      killSignal: 'SIGKILL',
     });
+    // our own timer rather than spawn's `timeout`, which leaves no trace of
+    // whether a SIGKILL was the deadline or the OOM killer
+    const timeoutMs = hermesTimeout(
+      process.env.PUSHY_HERMES_COMPILE_TIMEOUT_MS,
+      300_000,
+    );
+    let timedOut = false;
+    const deadline = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, timeoutMs);
     // hermesc echoes whole (minified) source lines per diagnostic: keep the
     // head and the tail, never an unbounded transcript
     const head: Buffer[] = [];
@@ -939,7 +971,12 @@ function runProcess(
     const finish = (outcome: ProcessOutcome) => {
       if (settled) return;
       settled = true;
-      resolve(outcome);
+      clearTimeout(deadline);
+      resolve(
+        timedOut && outcome.status === null
+          ? { ...outcome, timedOutAfterMs: timeoutMs }
+          : outcome,
+      );
     };
     child.once('error', (error) =>
       finish({ status: null, signal: null, stderr: '', error }),
@@ -1140,16 +1177,9 @@ export async function compileHermesByteCode({
         ? String(attempt.error.message ?? attempt.error)
         : attempt.stderr;
       const reason =
-        summarizeHermescStderr(fullStderr) ||
-        (attempt.signal
-          ? `signal ${attempt.signal} (compiler deadline or external termination)`
-          : '');
-      console.warn(
-        t('hermesBaseCompileFailed', {
-          reason: reason || `exit ${attempt.status}`,
-        }),
-      );
-      result.outcomeDetail = `base compile failed: ${reason || `exit ${attempt.status}`}`;
+        summarizeHermescStderr(fullStderr) || describeProcessFailure(attempt);
+      console.warn(t('hermesBaseCompileFailed', { reason }));
+      result.outcomeDetail = `base compile failed: ${reason}`;
       if (fullStderr.trim()) {
         // the summary drops noise; keep everything for bug reports — next to
         // the intermediate dir, never inside it (its content is packed)
@@ -1178,9 +1208,7 @@ export async function compileHermesByteCode({
         // unverified when asked to verify. The plain compile is simply
         // repeated below (compilePlain), which surfaces a real compiler
         // failure as the build error it is.
-        const reason =
-          (plain?.error && String(plain.error.message ?? plain.error)) ||
-          `exit ${plain?.status}`;
+        const reason = plain ? describeProcessFailure(plain) : 'not run';
         console.warn(t('hermesBasePlainCompileFailed', { reason }));
         result.outcome = 'dump-failed';
         result.outcomeDetail = `plain compile failed: ${reason}`;
